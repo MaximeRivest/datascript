@@ -1,0 +1,103 @@
+# Demo 06: Multiplayer Whiteboard
+#
+# An infinite canvas. Multiple people draw, type, and place sticky notes
+# simultaneously. Data syncs peer-to-peer via WebRTC — no central server
+# storing anything. Each participant's state lives in their own OPFS.
+# Reconnection merges via CRDTs.
+#
+# What it proves:
+#   WebRTC P2P + OPFS persistence + CRDT sync + Command Queue
+#   (60fps rendering of thousands of objects).
+#
+# Server cost: ~$1/month (signaling server only)
+# Compute location: All peers
+# Install required: No
+
+using WebNative: Canvas, Network, Sync, Vault, UI, Layout, Style
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#1e1e1e", accent = "#10b981", surface = "#111827"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- CRDT document (conflict-free replicated data type) ---
+state = Sync.crdt_doc!()
+
+# --- Persistence (local OPFS — survives tab close) ---
+local_cache = Vault.mount(:local)
+Sync.persist!(state, local_cache; key = "whiteboard_state")
+
+# --- Infinite canvas ---
+board = Canvas.infinite!(
+    background = :dots,
+    tools = [:pen, :highlighter, :eraser, :text, :sticky, :shape, :select],
+    colors = [:black, :red, :blue, :green, :yellow, :white],
+    zoom = (min = 0.1, max = 10.0)
+)
+
+# --- Bind canvas to CRDT ---
+Sync.bind!(state, board)
+
+# --- Layout ---
+Layout.page!(:whiteboard) do
+    Layout.header!("🎨 Whiteboard") do
+        Canvas.toolbar!(board)
+
+        UI.button!("🔗 Share") do
+            room = Network.P2P.create_room()
+            UI.modal!("Room Code: $(room.short_code)") do
+                UI.qr!(room.url)
+                UI.text!("Share this code with collaborators")
+            end
+            bind_room!(room)
+        end
+
+        UI.button!("🔗 Join") do
+            code = UI.prompt("Enter room code:")
+            room = Network.P2P.join_room(code)
+            bind_room!(room)
+        end
+
+        UI.badge!(id = "peer-count", text = "Solo")
+    end
+
+    Layout.main!(board)
+end
+
+# --- P2P sync ---
+function bind_room!(room)
+    # Bind CRDT state to the P2P room — all mutations replicate
+    Sync.bind!(state, room)
+
+    Network.P2P.on_peer_change!(room) do peers
+        n = length(peers)
+        UI.update_badge!("peer-count", text = "$n collaborator$(n > 1 ? "s" : "")")
+    end
+
+    UI.toast("Connected! Drawing syncs in real-time.")
+end
+
+# --- Canvas events → CRDT mutations ---
+Canvas.on_draw!(board) do stroke
+    Sync.mutate!(state, :strokes, push!(stroke))
+end
+
+Canvas.on_add_sticky!(board) do sticky
+    Sync.mutate!(state, :stickies, push!(sticky))
+end
+
+Canvas.on_move!(board) do object, new_pos
+    Sync.mutate!(state, :positions, set!(object.id, new_pos))
+end
+
+# --- Keyboard shortcuts ---
+Window.@shortcut "ctrl+z" begin
+    Sync.undo!(state)
+end
+
+Window.@shortcut "ctrl+shift+z" begin
+    Sync.redo!(state)
+end

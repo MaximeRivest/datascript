@@ -1,0 +1,205 @@
+# Demo 11: Zero-Install Cell Segmentation
+#
+# A postdoc drops a 2GB fluorescence microscopy TIFF into the browser.
+# A U-Net / Cellpose-style model (running on the workstation's A100 via
+# WebGPU) segments every cell. Results overlay live. Export labeled masks
+# or CSV of cell measurements. No Python. No conda.
+#
+# What it proves:
+#   WebGPU AI inference + Shard Bank (large images) + Polars (measurements)
+#   + File System Access (save next to source). Zero install on a $40K
+#   GPU workstation that was previously running Excel.
+#
+# Server cost: $0 (static hosting on lab intranet)
+# Compute location: Lab workstation GPU
+# Install required: No
+
+using WebNative: AI, WebGPU, Bank, Image, Polars, Vault, UI, Plot, Layout, Style, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#0c0c0c", accent = "#06b6d4", surface = "#171717"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Substrates ---
+cpu_bank = allocate(Bank, :cpu; target = 8GiB)
+gpu_bank = allocate(Bank, :gpu; target = 12GiB)
+
+# --- AI Model (cached on workstation's OPFS permanently) ---
+model = AI.load_model("https://models.bio.org/cellpose-cyto3.gguf";
+    backend = :webgpu,
+    cache = :persistent,
+    vram = gpu_bank
+)
+
+# --- State ---
+current_image = nothing
+current_masks = nothing
+current_stats = nothing
+
+# --- Layout ---
+Layout.page!(:segmentation) do
+    Layout.header!("🔬 Cell Segmentation") do
+        UI.badge!(id = "model-status", text = "Loading model...")
+        UI.badge!(id = "gpu-info")
+    end
+
+    Layout.main!() do
+        # Split view: image left, controls + results right
+        Layout.split!(ratio = 0.65) do
+            # Left: image viewer
+            UI.div!(id = "viewer-pane") do
+                UI.drop_zone!("Drop microscopy image\n(.tif, .nd2, .czi, .png)",
+                    id = "image-drop"
+                ) do file
+                    load_image!(file)
+                end
+            end
+
+            # Right: controls + results
+            UI.div!(id = "controls-pane") do
+                UI.div!(id = "seg-controls", visible = false) do
+                    UI.h3!("Segmentation Settings")
+
+                    UI.select!("Model:", id = "model-type",
+                        options = ["Cytoplasm", "Nuclei", "Cytoplasm + Nuclei"]
+                    )
+                    UI.slider!("Cell Diameter (px)", 10:1:200; default = 30, id = "diameter")
+                    UI.slider!("Confidence Threshold", 0.0:0.05:1.0; default = 0.5, id = "threshold")
+
+                    UI.select!("Channels:", id = "channels",
+                        options = ["DAPI", "GFP", "RFP", "Brightfield", "Auto-detect"]
+                    )
+
+                    UI.button!("▶ Segment", class = "primary") do
+                        run_segmentation!()
+                    end
+                end
+
+                # Results panel
+                UI.div!(id = "results-panel", visible = false) do
+                    UI.h3!("Measurements")
+                    UI.div!(id = "stats-summary")
+                    UI.div!(id = "stats-table")
+                    UI.div!(id = "stats-plots")
+
+                    UI.h3!("Export")
+                    UI.button!("💾 Save Masks (.tif)") do save_masks!() end
+                    UI.button!("📊 Save Measurements (.csv)") do save_measurements!() end
+                    UI.button!("💾 Save All") do save_all!() end
+                end
+            end
+        end
+    end
+end
+
+# --- Image loading ---
+function load_image!(file)
+    UI.toast("Loading image into Shard Bank...")
+    current_image = Image.load(file; bank = cpu_bank)
+
+    # Display with pan/zoom
+    viewer = Image.viewer!(current_image; id = "main-viewer")
+    UI.replace!("viewer-pane", viewer)
+
+    # Show controls
+    UI.show!("seg-controls")
+
+    info = Image.info(current_image)
+    UI.toast("Loaded: $(info.width)×$(info.height), $(info.channels) channels")
+end
+
+# --- Segmentation ---
+function run_segmentation!()
+    diameter = UI.get_value("diameter")
+    threshold = UI.get_value("threshold")
+    channels_str = UI.get_value("channels")
+
+    UI.toast("Segmenting on GPU...")
+
+    current_masks = AI.segment(model, current_image;
+        cell_diameter = diameter,
+        confidence_threshold = threshold,
+        channels = channels_str == "Auto-detect" ? :auto : [Symbol(channels_str)],
+        tile_size = 1024,          # Tiles images larger than VRAM
+        tile_overlap = 128
+    )
+
+    # Overlay masks on viewer
+    Image.overlay!("main-viewer", current_masks;
+        colormap = :label,
+        opacity = 0.4,
+        outline = true
+    )
+
+    # Compute measurements via Polars
+    current_stats = Image.measure(current_masks, current_image;
+        features = [:area, :perimeter, :eccentricity, :solidity,
+                    :intensity_mean, :intensity_max, :intensity_std]
+    )
+
+    # Show results
+    UI.show!("results-panel")
+    render_results!()
+
+    n = nrow(current_stats)
+    UI.toast("Found $n cells!")
+end
+
+# --- Results display ---
+function render_results!()
+    # Summary
+    UI.update!("stats-summary") do
+        n = nrow(current_stats)
+        avg_area = round(mean(current_stats.area), digits = 1)
+        UI.text!("Cells detected: $n | Mean area: $avg_area px²")
+    end
+
+    # Table
+    UI.update!("stats-table") do
+        UI.table!(current_stats;
+            virtual_scroll = true,
+            sortable = true,
+            max_height = "300px"
+        )
+    end
+
+    # Plots
+    UI.update!("stats-plots") do
+        Plot.histogram!(current_stats; x = :area, bins = 50,
+            title = "Cell Area Distribution")
+        Plot.scatter!(current_stats; x = :area, y = :eccentricity,
+            color = :intensity_mean, title = "Area vs Eccentricity")
+    end
+end
+
+# --- Export ---
+function save_masks!()
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    write!(dir, "masks.tif", Image.to_tiff(current_masks))
+    UI.toast("Masks saved!")
+end
+
+function save_measurements!()
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    write!(dir, "measurements.csv", Polars.to_csv(current_stats))
+    UI.toast("Measurements saved!")
+end
+
+function save_all!()
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    write!(dir, "masks.tif", Image.to_tiff(current_masks))
+    write!(dir, "measurements.csv", Polars.to_csv(current_stats))
+    write!(dir, "overlay.png", Image.screenshot("main-viewer"))
+    UI.toast("All files saved!")
+end
+
+# --- GPU status ---
+AI.on_loaded!(model) do
+    info = WebGPU.device_info()
+    UI.update_badge!("model-status", text = "✅ Model ready")
+    UI.update_badge!("gpu-info", text = "GPU: $(info.name) | $(info.vram_total) VRAM")
+end

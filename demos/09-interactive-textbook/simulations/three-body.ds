@@ -1,0 +1,52 @@
+# Simulation: Three-Body Problem
+#
+# Embedded inside a .typst chapter via <ds-sim src="three-body.ds" />
+# Runs on the student's GPU via WebGPU.
+
+using WebNative: Physics, WebGPU, UI, Plot
+
+# --- Simulation ---
+sim = Physics.create!(
+    bodies = 3,
+    gravity = 9.81,
+    integrator = :verlet,
+    initial_conditions = [
+        (pos = (0.0, 0.0), vel = (0.5, 0.0), mass = 1.0),
+        (pos = (1.0, 0.0), vel = (0.0, 0.5), mass = 1.0),
+        (pos = (0.5, 0.87), vel = (-0.5, -0.5), mass = 1.0),
+    ]
+)
+
+# --- 3D render (WebGPU, 60fps) ---
+scene = WebGPU.render_loop!(sim;
+    camera = :orbit,
+    trails = true,
+    trail_length = 500
+)
+
+# --- Student controls ---
+UI.slider!("Gravity", 0.0:0.1:20.0; default = 9.81) do g
+    Physics.set!(sim, :gravity, g)
+end
+
+UI.slider!("Time Scale", 0.1:0.1:5.0; default = 1.0) do t
+    Physics.set!(sim, :time_scale, t)
+end
+
+UI.button!("Reset") do
+    Physics.reset!(sim)
+end
+
+UI.button!("Randomize Positions") do
+    Physics.randomize!(sim, :positions)
+end
+
+# --- Energy conservation plot (updates live) ---
+Plot.live_line!(sim;
+    y = [:kinetic_energy, :potential_energy, :total_energy],
+    window = 500,
+    title = "Energy Conservation"
+)
+
+# --- Persist student's experiment state ---
+Physics.autosave!(sim; to = :opfs, key = "three_body_state")

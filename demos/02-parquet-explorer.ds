@@ -1,0 +1,99 @@
+# Demo 02: 6 GiB Parquet Explorer
+#
+# Drop a multi-gigabyte Parquet file into the browser.
+# Instantly query it with SQL. Sort, filter, and visualize 38 million rows
+# at 60fps. No server. No upload.
+#
+# What it proves:
+#   DuckDB-Wasm + Shard Bank + Polars + zero-copy Rust aggregates.
+#   The entire experiment report (datascienceecosystem), productized.
+#
+# Server cost: $0
+# Compute location: Visitor's CPU (Shard Bank)
+# Install required: No
+
+using WebNative: Ingest, Bank, Polars, UI, Plot, Layout, Style, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "JetBrains Mono",
+    colors = (primary = "#0d1117", accent = "#58a6ff", surface = "#161b22"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Allocate the CPU Shard Bank (auto-shards at 256 MiB) ---
+bank = allocate(Bank, :cpu; target = 12GiB)
+
+# --- State ---
+manifest = nothing
+df = nothing
+
+# --- Layout ---
+Layout.page!(:explorer) do
+    Layout.header!("📊 Parquet Explorer — Drop any .parquet file")
+
+    Layout.main!() do
+        # Drop zone (visible until a file is loaded)
+        UI.drop_zone!("Drop .parquet file here (up to 12 GiB)", id = "dropzone") do file
+            UI.hide!("dropzone")
+            UI.show!("workspace")
+            load_file!(file)
+        end
+
+        # Workspace (hidden until file loaded)
+        UI.div!(id = "workspace", visible = false) do
+            # SQL query bar
+            UI.code_input!("SQL:", id = "sql-input";
+                default = "SELECT * FROM data LIMIT 1000",
+                language = :sql
+            )
+            UI.button!("▶ Run Query", id = "run-query") do
+                run_query!(UI.get_value("sql-input"))
+            end
+
+            # Results area
+            UI.div!(id = "results")
+
+            # Stats bar
+            UI.div!(id = "stats-bar", class = "stats")
+        end
+    end
+end
+
+# --- File Loading ---
+function load_file!(file)
+    UI.toast("Routing into Shard Bank...")
+
+    manifest = Ingest.route!(file, bank) do db
+        query(db, "SELECT * FROM parquet_scan('dropped.parquet')")
+    end
+
+    df = Polars.dataframe(manifest; strategy = :arena)
+
+    UI.update!("stats-bar") do
+        UI.text!("Rows: $(nrow(df)) | Columns: $(ncol(df)) | Bank: $(Bank.used(bank))")
+    end
+
+    # Show first 1000 rows
+    run_query!("SELECT * FROM data LIMIT 1000")
+end
+
+# --- Query Execution ---
+function run_query!(sql::String)
+    UI.update!("results") do
+        result = Polars.sql(df, sql)
+        UI.table!(result; virtual_scroll = true, sortable = true, exportable = true)
+
+        # Auto-detect plottable columns
+        numerics = filter(col -> eltype(col) <: Number, columns(result))
+        if length(numerics) >= 1
+            Plot.histogram!(result; x = first(numerics).name, bins = 100)
+        end
+    end
+end
+
+# --- Keyboard shortcut ---
+Window.@shortcut "ctrl+enter" begin
+    run_query!(UI.get_value("sql-input"))
+end

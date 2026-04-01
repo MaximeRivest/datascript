@@ -1,0 +1,95 @@
+# Demo 03: Peer-to-Peer Photo Share
+#
+# A "local Google Photos" — your images live in your OS folder, never uploaded.
+# When you want to share an album with someone on another machine, you open
+# the same URL on both devices. A direct encrypted WebRTC tunnel sends
+# the photos device-to-device.
+#
+# What it proves:
+#   File System Access + WebRTC P2P tunnel + OPFS cache + zero cloud storage.
+#
+# Server cost: ~$1/month (thin signaling server only)
+# Compute location: Both devices
+# Install required: No
+
+using WebNative: Vault, Network, UI, Image, Layout, Style
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#fafafa", accent = "#2563eb", surface = "#f1f5f9"),
+    spacing = :comfortable,
+    mode = :light
+))
+
+# --- Storage ---
+photos = Vault.mount(:os_folder;
+    prompt = "Select your photos folder",
+    start_in = :pictures
+)
+
+# --- Layout ---
+Layout.page!(:photos) do
+    Layout.header!("📸 Local Photos") do
+        UI.button!("📤 Share Album", id = "share-btn") do
+            start_share!()
+        end
+        UI.button!("📥 Receive", id = "receive-btn") do
+            start_receive!()
+        end
+    end
+
+    Layout.main!() do
+        # Photo grid with lazy thumbnail loading
+        images = Vault.list(photos, ext = [".jpg", ".jpeg", ".png", ".heic", ".webp"])
+        UI.image_grid!(images; columns = 4, lazy = true) do img
+            # Click to view full-res
+            UI.lightbox!(Image.load(img))
+        end
+    end
+end
+
+# --- Sharing (Sender) ---
+function start_share!()
+    # Generate a short shareable code
+    code = Network.P2P.create_room()
+    UI.modal!("Share Code: $(code.short_code)") do
+        UI.text!("Open this app on the other device and enter this code.")
+        UI.qr!(code.short_code)
+        UI.text!("Waiting for connection...")
+
+        Network.P2P.on_connect!(code) do peer
+            UI.dismiss_modal!()
+            UI.toast("Connected to $(peer.name)!")
+
+            # Let user select photos to share
+            selected = UI.select_from_grid!()
+
+            UI.progress!("Sending $(length(selected)) photos...") do progress
+                for (i, img) in enumerate(selected)
+                    send!(peer, :file, read(photos, img.name))
+                    progress(i / length(selected))
+                end
+            end
+
+            UI.toast("$(length(selected)) photos sent! (Never touched a server)")
+        end
+    end
+end
+
+# --- Receiving ---
+function start_receive!()
+    code = UI.prompt("Enter the share code:")
+
+    peer = Network.P2P.connect(code)
+    UI.toast("Connected! Waiting for photos...")
+
+    # Save received photos to a subfolder
+    received_dir = Vault.ensure_dir!(photos, "Received/$(today())")
+
+    Network.P2P.on_receive!(peer, :file) do file_data
+        write!(received_dir, file_data.name, file_data.bytes)
+        UI.toast("Received: $(file_data.name)")
+        UI.refresh_grid!()  # Show the new photo immediately
+    end
+end

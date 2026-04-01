@@ -1,0 +1,213 @@
+# Demo 13: Genomics Variant Explorer
+#
+# A clinical genomics researcher drops a 4GB VCF file into the browser.
+# DuckDB-Wasm + Shard Bank indexes it instantly. Query variants by gene,
+# filter by allele frequency, cross-reference with ClinVar annotations.
+# All SQL, all local, all at Polars speed.
+#
+# What it proves:
+#   DuckDB-Wasm + Shard Bank + Polars on regulated data.
+#   The VCF NEVER leaves the hospital workstation. HIPAA/GDPR safe.
+#
+# Server cost: $0
+# Compute location: Visitor's CPU
+# Install required: No
+
+using WebNative: Ingest, Bank, Polars, UI, Plot, Layout, Style, Vault, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Inter", code = "JetBrains Mono"),
+    colors = (primary = "#0f172a", accent = "#0ea5e9", surface = "#1e293b",
+              pathogenic = "#ef4444", benign = "#22c55e", uncertain = "#eab308"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Shard Bank ---
+bank = allocate(Bank, :cpu; target = 12GiB)
+
+# --- ClinVar reference (cached in OPFS — downloaded once) ---
+clinvar = Ingest.cached_reference!("https://data.bio.org/clinvar_2026.parquet";
+    cache = :persistent,
+    bank = bank
+)
+
+# --- State ---
+variants_df = nothing
+annotated_df = nothing
+
+# --- Layout ---
+Layout.page!(:genomics) do
+    Layout.header!("🧬 Variant Explorer") do
+        UI.badge!(id = "status", text = "Drop a VCF file")
+        UI.badge!(id = "privacy", text = "🔒 All data stays on this machine")
+    end
+
+    Layout.main!() do
+        UI.drop_zone!("Drop .vcf or .vcf.gz file\n(HIPAA safe — never uploaded)",
+            id = "vcf-drop"
+        ) do file
+            load_vcf!(file)
+        end
+
+        UI.div!(id = "workspace", visible = false) do
+            Layout.split!(ratio = 0.35) do
+                # Left: search and filters
+                UI.div!(id = "filter-panel") do
+                    UI.h3!("🔍 Query")
+                    UI.search_input!("Gene name:", id = "gene-search") do gene
+                        query_gene!(gene)
+                    end
+
+                    UI.h4!("Filters")
+                    UI.slider!("Min Quality", 0:1:100; default = 30, id = "min-qual")
+                    UI.range_slider!("Allele Frequency", 0.0:0.01:1.0;
+                        default = (0.0, 0.05), id = "af-range")
+                    UI.checkbox_group!("Clinical Significance:", id = "sig-filter",
+                        options = ["Pathogenic", "Likely pathogenic",
+                                   "Uncertain", "Likely benign", "Benign"],
+                        default = ["Pathogenic", "Likely pathogenic"]
+                    )
+                    UI.button!("Apply Filters") do
+                        apply_filters!()
+                    end
+
+                    # SQL console for power users
+                    UI.collapsible!("Advanced SQL") do
+                        UI.code_input!("", id = "sql-input"; language = :sql)
+                        UI.button!("▶ Run SQL") do
+                            result = Polars.sql(variants_df, UI.get_value("sql-input"))
+                            render_results!(result)
+                        end
+                    end
+                end
+
+                # Right: results
+                UI.div!(id = "results-panel") do
+                    UI.div!(id = "alert-bar")
+                    UI.div!(id = "results-table")
+                    UI.div!(id = "results-plots")
+                end
+            end
+        end
+    end
+end
+
+# --- VCF Loading ---
+function load_vcf!(file)
+    UI.update_badge!("status", text = "Parsing VCF into Shard Bank...")
+
+    manifest = Ingest.route!(file, bank) do db
+        query(db, """
+            SELECT
+                chrom, pos, id as variant_id, ref, alt, qual, filter,
+                regexp_extract(info, 'AF=([0-9.]+)', 1)::DOUBLE as allele_freq,
+                regexp_extract(info, 'GENE=([^;]+)', 1) as gene,
+                regexp_extract(info, 'DP=([0-9]+)', 1)::INTEGER as depth
+            FROM read_csv('dropped.vcf',
+                delim = '\t', comment = '#',
+                columns = {'chrom':'VARCHAR','pos':'BIGINT','id':'VARCHAR',
+                          'ref':'VARCHAR','alt':'VARCHAR','qual':'DOUBLE',
+                          'filter':'VARCHAR','info':'VARCHAR',
+                          'format':'VARCHAR','sample':'VARCHAR'})
+        """)
+    end
+
+    variants_df = Polars.dataframe(manifest; strategy = :arena)
+
+    # Cross-reference with ClinVar
+    clinvar_df = Polars.dataframe(clinvar; strategy = :arena)
+    annotated_df = Polars.join(variants_df, clinvar_df;
+        on = [:chrom, :pos, :ref, :alt],
+        how = :left
+    )
+
+    UI.hide!("vcf-drop")
+    UI.show!("workspace")
+
+    n = nrow(variants_df)
+    UI.update_badge!("status", text = "$n variants loaded")
+
+    # Check for pathogenic variants
+    pathogenic = filter(annotated_df, :(significance == "Pathogenic"))
+    if nrow(pathogenic) > 0
+        UI.update!("alert-bar") do
+            UI.alert!("⚠️ $(nrow(pathogenic)) pathogenic variants found",
+                style = :warning)
+        end
+    end
+
+    render_results!(annotated_df)
+end
+
+# --- Querying ---
+function query_gene!(gene::String)
+    if isempty(gene)
+        render_results!(annotated_df)
+        return
+    end
+    filtered = filter(annotated_df,
+        :(gene != nothing && contains(lowercase(gene), $(lowercase(gene)))))
+    render_results!(filtered)
+end
+
+function apply_filters!()
+    min_qual = UI.get_value("min-qual")
+    af_range = UI.get_value("af-range")
+    sig_values = UI.get_value("sig-filter")
+
+    filtered = annotated_df
+    filtered = filter(filtered, :(qual >= $min_qual))
+
+    if !isnothing(af_range)
+        filtered = filter(filtered,
+            :(allele_freq >= $(af_range[1]) && allele_freq <= $(af_range[2])))
+    end
+
+    if !isempty(sig_values)
+        filtered = filter(filtered, :(significance in $sig_values))
+    end
+
+    render_results!(filtered)
+end
+
+# --- Display ---
+function render_results!(df)
+    UI.update!("results-table") do
+        UI.table!(df;
+            virtual_scroll = true,
+            sortable = true,
+            exportable = true,
+            highlight_column = :significance,
+            highlight_rules = Dict(
+                "Pathogenic" => :pathogenic,
+                "Likely pathogenic" => :pathogenic,
+                "Benign" => :benign,
+                "Likely benign" => :benign,
+                "Uncertain significance" => :uncertain
+            )
+        )
+    end
+
+    UI.update!("results-plots") do
+        # Variant distribution across chromosomes
+        Plot.bar!(Polars.count_by(df, :chrom);
+            x = :chrom, y = :count,
+            title = "Variants per Chromosome")
+
+        # Allele frequency distribution
+        has_af = filter(df, :(allele_freq != nothing))
+        if nrow(has_af) > 0
+            Plot.histogram!(has_af; x = :allele_freq, bins = 100,
+                title = "Allele Frequency Distribution")
+        end
+    end
+end
+
+# --- Export ---
+Window.@shortcut "ctrl+s" begin
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    write!(dir, "variants_annotated.csv", Polars.to_csv(annotated_df))
+    UI.toast("Exported annotated variants!")
+end

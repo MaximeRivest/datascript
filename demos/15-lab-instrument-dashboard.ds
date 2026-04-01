@@ -1,0 +1,232 @@
+# Demo 15: Lab Instrument Dashboard
+#
+# A shared lab dashboard that processes output files from plate readers,
+# flow cytometers, and qPCR machines. Researchers drop instrument files
+# (.fcs, .xlsx, .csv) and get instant analysis — gating, Ct calculations,
+# dose-response curves. The PI sees all experiments in one place.
+#
+# What it proves:
+#   Replaces proprietary instrument software ($$$, Windows-only, from 2008)
+#   with one URL. Polars for million-cell flow cytometry. Plot for
+#   publication-quality figures. File System Access for organized export.
+#
+# Server cost: $0 (static hosting on lab intranet)
+# Compute location: Lab workstation CPU
+# Install required: No
+
+using WebNative: Ingest, Bank, Polars, Plot, Stats, Vault, UI, Layout, Style, Router, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#ffffff", accent = "#7c3aed", surface = "#fafafa",
+              positive = "#22c55e", negative = "#ef4444"),
+    spacing = :comfortable,
+    mode = :light
+))
+
+# --- Shard Bank (flow cytometry files can be large) ---
+bank = allocate(Bank, :cpu; target = 4GiB)
+
+# --- Results archive (OPFS, persists across sessions) ---
+archive = Vault.mount(:local)
+
+# --- Layout ---
+Layout.page!(:lab) do
+    Layout.header!("🧪 Lab Dashboard") do
+        UI.badge!(id = "user-badge", text = "Lab Member")
+    end
+
+    Layout.sidebar!() do
+        UI.nav_item!("📊 Flow Cytometry", href = "/flow")
+        UI.nav_item!("🧬 qPCR", href = "/qpcr")
+        UI.nav_item!("💊 Plate Assay", href = "/plate")
+        UI.nav_item!("📁 Archive", href = "/archive")
+    end
+
+    Layout.main!(Router.outlet())
+end
+
+# ============================================================
+# FLOW CYTOMETRY
+# ============================================================
+Router.route("/flow") do
+    UI.h2!("Flow Cytometry Analysis")
+
+    UI.drop_zone!("Drop .fcs files") do files
+        for file in files
+            analyze_fcs!(file)
+        end
+    end
+end
+
+function analyze_fcs!(file)
+    UI.h3!(file.name)
+
+    # Parse FCS into Polars dataframe (millions of events)
+    events = Ingest.read_fcs(file; bank = bank)
+    df = Polars.dataframe(events)
+    n = nrow(df)
+
+    UI.text!("Events: $n")
+
+    # Forward/Side scatter — main gating plot
+    gate_plot = Plot.scatter!(df; x = :FSC_A, y = :SSC_A,
+        title = "FSC vs SSC ($n events)",
+        density = true,  # Density coloring for millions of points
+        interactive = true
+    )
+
+    # Interactive polygon gating
+    Plot.on_gate!(gate_plot) do gate
+        gated = Polars.filter_polygon(df, gate; x = :FSC_A, y = :SSC_A)
+        pct = round(nrow(gated) / n * 100, digits = 1)
+
+        UI.text!("Gated: $(nrow(gated)) events ($pct%)")
+
+        # Fluorescence channels of gated population
+        channels = filter(c -> startswith(string(c), r"FITC|PE|APC|BV"),
+                         names(gated))
+
+        for ch in channels
+            Plot.histogram!(gated; x = ch, bins = 256,
+                title = "$ch distribution (gated)")
+        end
+
+        # MFI summary table
+        summary = Polars.summarize(gated, channels;
+            stats = [:mean, :median, :std, :cv])
+        UI.table!(summary; exportable = true)
+    end
+
+    # Save to archive
+    UI.button!("💾 Save to Archive") do
+        write!(archive, "flow/$(today())_$(file.stem).json",
+            JSON.stringify((file = file.name, events = n, date = today())))
+    end
+end
+
+# ============================================================
+# qPCR
+# ============================================================
+Router.route("/qpcr") do
+    UI.h2!("qPCR Analysis")
+
+    UI.drop_zone!("Drop qPCR export (.csv, .xlsx)") do file
+        analyze_qpcr!(file)
+    end
+end
+
+function analyze_qpcr!(file)
+    raw = Polars.read_auto(file)
+
+    # Amplification curves
+    Plot.line!(raw; x = :cycle, y = :fluorescence, color = :well,
+        title = "Amplification Curves")
+
+    # Ct calculation
+    UI.h3!("Ct Values")
+    ct_method = UI.select!("Method:", options = ["Second Derivative", "Threshold"])
+    threshold = UI.number_input!("Threshold:", default = 0.2)
+
+    ct_values = Stats.qpcr_ct(raw;
+        method = ct_method == "Second Derivative" ? :second_derivative : :threshold,
+        threshold = threshold
+    )
+
+    UI.table!(ct_values; sortable = true, exportable = true)
+
+    # Delta-delta Ct
+    UI.h3!("Relative Expression (ΔΔCt)")
+
+    ref_gene = UI.select!("Reference Gene:",
+        options = unique(ct_values.gene))
+    ctrl_group = UI.select!("Control Group:",
+        options = unique(ct_values.group))
+
+    UI.button!("Calculate ΔΔCt") do
+        fold_change = Stats.delta_delta_ct(ct_values;
+            reference_gene = ref_gene,
+            control_group = ctrl_group,
+            error_method = :sem
+        )
+
+        Plot.bar!(fold_change; x = :gene, y = :fold_change,
+            error = :sem, color = :group,
+            title = "Relative Expression (ΔΔCt)",
+            ylabel = "Fold Change",
+            significance = Stats.ttest_pairs(fold_change)
+        )
+
+        UI.table!(fold_change; exportable = true)
+    end
+end
+
+# ============================================================
+# PLATE ASSAY (dose-response, viability, etc.)
+# ============================================================
+Router.route("/plate") do
+    UI.h2!("Plate Assay Analysis")
+
+    UI.drop_zone!("Drop plate reader export (.csv, .xlsx)") do file
+        analyze_plate!(file)
+    end
+end
+
+function analyze_plate!(file)
+    raw = Polars.read_auto(file)
+
+    # Plate heatmap (96-well or 384-well)
+    UI.h3!("Plate Heatmap")
+    Plot.plate_heatmap!(raw; rows = :row, cols = :column, value = :absorbance,
+        plate_format = :auto_detect)
+
+    # Dose-response curve fitting
+    UI.h3!("Dose-Response Curve")
+
+    concentration_col = UI.select!("Concentration column:",
+        options = names(raw))
+    response_col = UI.select!("Response column:",
+        options = names(raw))
+
+    UI.button!("Fit Curve") do
+        fit = Stats.dose_response(raw;
+            concentration = Symbol(concentration_col),
+            response = Symbol(response_col),
+            model = :four_parameter_logistic
+        )
+
+        Plot.dose_response!(fit;
+            title = "Dose-Response Curve",
+            show_ic50 = true,
+            show_confidence = true
+        )
+
+        UI.text!("IC50: $(round(fit.ic50, sigdigits = 3)) | R²: $(round(fit.r_squared, digits = 3))")
+        UI.table!(fit.parameters; exportable = true)
+    end
+end
+
+# ============================================================
+# ARCHIVE
+# ============================================================
+Router.route("/archive") do
+    UI.h2!("Experiment Archive")
+
+    entries = Vault.list(archive; recursive = true)
+    for entry in sort(entries; by = :modified, rev = true)
+        data = JSON.parse(read(archive, entry.path))
+        UI.card!("$(data.date) — $(data.file)"; compact = true)
+    end
+end
+
+# --- Export all results ---
+Window.@shortcut "ctrl+s" begin
+    dir = Vault.mount(:os_folder; start_in = :documents,
+        create_if_missing = "LabDashboard_Export")
+
+    # Export whatever is currently displayed
+    UI.export_visible_tables!(dir)
+    UI.export_visible_plots!(dir; format = :svg)
+    UI.toast("All visible results exported!")
+end

@@ -1,0 +1,97 @@
+# Demo 05: Browser-Native Jupyter
+#
+# An interactive notebook — but instead of a Python kernel on a $200/month
+# server, cells execute via the in-browser JIT at C++ speeds.
+# Plots render via WebGPU. The notebook saves to your local file system.
+# Sharable as a URL.
+#
+# What it proves:
+#   JIT compiler (Wasm generating Wasm) + interactive REPL + Polars
+#   dataframes + zero infrastructure.
+#
+# Server cost: $0
+# Compute location: Visitor's CPU + GPU
+# Install required: No
+
+using WebNative: Notebook, Polars, Plot, Vault, UI, Layout, Style, Bank, Ingest, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Inter", code = "JetBrains Mono"),
+    colors = (primary = "#ffffff", accent = "#f97316", surface = "#fafafa"),
+    spacing = :comfortable,
+    mode = :light
+))
+
+# --- Compute substrate ---
+bank = allocate(Bank, :cpu; target = 8GiB)
+
+# --- Notebook ---
+nb = Notebook.create!(title = "Untitled Notebook")
+
+# --- Autosave to local folder ---
+save_dir = nothing
+
+Window.@shortcut "ctrl+s" begin
+    if isnothing(save_dir)
+        save_dir = Vault.mount(:os_folder;
+            prompt = "Choose where to save notebooks",
+            start_in = :documents,
+            create_if_missing = "DataScript_Notebooks"
+        )
+    end
+    Notebook.save!(nb, save_dir)
+    UI.toast("Saved!")
+end
+
+# --- Layout ---
+Layout.page!(:notebook) do
+    Layout.header!("📓 DataScript Notebook") do
+        UI.button!("+ Code Cell") do
+            Notebook.add_cell!(nb, :code)
+        end
+        UI.button!("+ Markdown Cell") do
+            Notebook.add_cell!(nb, :markdown)
+        end
+        UI.button!("▶ Run All") do
+            Notebook.run_all!(nb)
+        end
+        UI.button!("📂 Open") do
+            dir = Vault.mount(:os_folder; start_in = :documents)
+            file = UI.file_picker!(dir; ext = [".ds", ".dsnb"])
+            Notebook.load!(nb, file)
+        end
+    end
+
+    Layout.main!() do
+        Notebook.render!(nb)
+    end
+end
+
+# --- Cell execution ---
+# When a user writes code in a cell and hits Shift+Enter,
+# the JIT compiles it to Wasm and executes it.
+# The standard library is available in every cell.
+#
+# Example cell contents:
+#
+#   df = Polars.read_csv("sales.csv")
+#   filtered = filter(df, :(revenue > 10_000))
+#   Plot.bar!(filtered, x = :region, y = :revenue)
+#
+# Example with Shard Bank:
+#
+#   manifest = Ingest.route!("big_data.parquet", bank) do db
+#       query(db, "SELECT * FROM parquet_scan('dropped.parquet')")
+#   end
+#   df = Polars.dataframe(manifest; strategy = :arena)
+#   Plot.scatter!(df; x = :feature_a, y = :feature_b, color = :label)
+
+# --- Keyboard shortcuts ---
+Window.@shortcut "shift+enter" begin
+    Notebook.run_current_cell!(nb)
+end
+
+Window.@shortcut "ctrl+enter" begin
+    Notebook.run_current_cell!(nb; advance = false)
+end

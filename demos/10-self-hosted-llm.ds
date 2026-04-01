@@ -1,0 +1,170 @@
+# Demo 10: Self-Hosted LLM Chat
+#
+# A ChatGPT-like interface where a 7B quantized LLM runs ENTIRELY on the
+# visitor's GPU. The developer publishes a static site. The model downloads
+# once to the visitor's OPFS (cached forever). Every subsequent conversation
+# is instant, private, and free.
+#
+# What it proves:
+#   The ultimate demo. 23 GiB WebGPU VRAM + Shard Bank for KV cache +
+#   OPFS model persistence + zero server compute.
+#   A full LLM chatbot as a static website.
+#
+# Server cost: Static hosting only
+# Compute location: Visitor's GPU
+# Install required: No
+
+using WebNative: AI, Bank, WebGPU, UI, Vault, Layout, Style, System
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Inter", code = "JetBrains Mono"),
+    colors = (primary = "#0f0f0f", accent = "#8b5cf6", surface = "#1a1a1a",
+              user_msg = "#2d2d3d", ai_msg = "#1a1a2e"),
+    spacing = :comfortable,
+    mode = :dark
+))
+
+# --- GPU Substrate ---
+vram = allocate(Bank, :gpu; target = 8GiB)
+
+# --- LLM (downloaded once, cached permanently in visitor's OPFS) ---
+llm = AI.load_model("https://models.cdn.org/llama-7b-q4.gguf";
+    backend = :webgpu,
+    cache = :persistent,
+    vram = vram,
+    context_length = 4096
+)
+
+# --- Conversation history (local, private) ---
+history_vault = Vault.mount(:local)
+conversations = AI.load_history(history_vault; key = "chat_history")
+
+# --- Layout ---
+Layout.page!(:chat) do
+    Layout.sidebar!() do
+        UI.h3!("💬 Conversations")
+        UI.button!("+ New Chat") do
+            new_conversation!()
+        end
+        UI.div!(id = "conversation-list")
+        render_conversation_list!()
+    end
+
+    Layout.main!() do
+        UI.div!(id = "chat-messages", class = "chat-scroll")
+        UI.div!(class = "chat-input-bar") do
+            UI.textarea!("Message...", id = "user-input";
+                rows = 1, autogrow = true
+            )
+            UI.button!("Send", id = "send-btn") do
+                send_message!()
+            end
+        end
+    end
+
+    Layout.footer!() do
+        UI.text!(id = "model-status")
+        update_status!()
+    end
+end
+
+# --- Model status ---
+function update_status!()
+    if AI.is_loaded(llm)
+        info = AI.model_info(llm)
+        UI.update!("model-status",
+            text = "✅ $(info.name) | $(info.params) params | $(info.vram_used) VRAM | Running on YOUR GPU"
+        )
+    else
+        pct = AI.download_progress(llm)
+        UI.update!("model-status",
+            text = "⬇️ Downloading model: $(round(pct * 100))%"
+        )
+    end
+end
+
+# --- Conversation management ---
+current_convo = nothing
+
+function new_conversation!()
+    current_convo = AI.new_conversation(conversations)
+    UI.clear!("chat-messages")
+    render_conversation_list!()
+end
+
+function render_conversation_list!()
+    UI.update!("conversation-list") do
+        for convo in reverse(conversations)
+            UI.nav_item!(convo.title; truncate = 30) do
+                current_convo = convo
+                render_messages!(convo)
+            end
+        end
+    end
+end
+
+function render_messages!(convo)
+    UI.update!("chat-messages") do
+        for msg in convo.messages
+            role_class = msg.role == :user ? "user_msg" : "ai_msg"
+            UI.div!(class = role_class) do
+                UI.markdown!(msg.content)
+            end
+        end
+        UI.scroll_to_bottom!("chat-messages")
+    end
+end
+
+# --- Send message ---
+function send_message!()
+    text = UI.get_value("user-input")
+    if isempty(strip(text))
+        return
+    end
+    UI.set_value!("user-input", "")
+
+    if isnothing(current_convo)
+        new_conversation!()
+    end
+
+    # Show user message
+    AI.add_message!(current_convo, :user, text)
+    UI.append!("chat-messages", UI.div(text; class = "user_msg"))
+
+    # Create empty AI response bubble
+    response_div = UI.append!("chat-messages", UI.div(""; class = "ai_msg"))
+
+    # Stream tokens from the LOCAL GPU
+    response = AI.generate(llm, current_convo.messages;
+        stream = true,
+        max_tokens = 2048,
+        temperature = 0.7
+    )
+
+    full_response = ""
+    AI.on_token!(response) do token
+        full_response *= token
+        UI.set_markdown!(response_div, full_response)
+        UI.scroll_to_bottom!("chat-messages")
+    end
+
+    AI.on_complete!(response) do
+        AI.add_message!(current_convo, :assistant, full_response)
+        AI.save_history!(conversations, history_vault; key = "chat_history")
+    end
+end
+
+# --- Keyboard shortcut ---
+Window.@shortcut "enter" begin
+    if UI.is_focused("user-input") && !UI.is_shift_held()
+        send_message!()
+    end
+end
+
+# --- PWA for offline chat ---
+if System.is_installable_pwa()
+    UI.banner!("Install for offline AI chat — works without internet") do
+        System.prompt_pwa_install()
+    end
+end

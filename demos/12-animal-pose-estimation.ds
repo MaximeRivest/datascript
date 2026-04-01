@@ -1,0 +1,189 @@
+# Demo 12: Animal Behavior Pose Estimation
+#
+# A neuroscience lab records mouse behavior videos. Drop an .mp4 into the
+# browser. A DeepLabCut-style pose model (WebGPU) tracks body parts frame
+# by frame. Skeleton overlays, trajectory plots, and exportable coordinates.
+#
+# What it proves:
+#   WebGPU video inference + Polars (millions of coordinate rows) +
+#   real-time visualization. Replaces a dedicated Linux workstation
+#   with a specific CUDA version that breaks every 6 months.
+#
+# Server cost: $0
+# Compute location: Lab workstation GPU
+# Install required: No
+
+using WebNative: AI, WebGPU, Bank, Video, Polars, Plot, Vault, UI, Layout, Style
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#0a0a0a", accent = "#f59e0b", surface = "#141414"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Substrates ---
+gpu_bank = allocate(Bank, :gpu; target = 8GiB)
+cpu_bank = allocate(Bank, :cpu; target = 4GiB)
+
+# --- Pose model ---
+pose_model = AI.load_model("https://models.bio.org/dlc-mouse-topdown.gguf";
+    backend = :webgpu,
+    cache = :persistent,
+    vram = gpu_bank
+)
+
+# --- Skeleton definition ---
+skeleton = AI.PoseSkeleton(
+    keypoints = [:nose, :left_ear, :right_ear, :neck, :left_forepaw,
+                 :right_forepaw, :spine_mid, :left_hindpaw, :right_hindpaw,
+                 :tail_base, :tail_mid, :tail_tip],
+    connections = [
+        (:nose, :neck), (:left_ear, :neck), (:right_ear, :neck),
+        (:neck, :left_forepaw), (:neck, :right_forepaw),
+        (:neck, :spine_mid), (:spine_mid, :left_hindpaw),
+        (:spine_mid, :right_hindpaw), (:spine_mid, :tail_base),
+        (:tail_base, :tail_mid), (:tail_mid, :tail_tip)
+    ]
+)
+
+# --- State ---
+current_video = nothing
+keypoints_df = nothing
+
+# --- Layout ---
+Layout.page!(:pose) do
+    Layout.header!("🐁 Pose Estimation") do
+        UI.badge!(id = "status", text = "Drop a video to begin")
+    end
+
+    Layout.main!() do
+        Layout.split!(ratio = 0.55) do
+            # Left: video + overlay
+            UI.div!(id = "video-pane") do
+                UI.drop_zone!("Drop behavior video (.mp4, .avi)", id = "video-drop") do file
+                    load_video!(file)
+                end
+            end
+
+            # Right: controls + analysis
+            UI.div!(id = "analysis-pane") do
+                UI.div!(id = "controls", visible = false) do
+                    UI.h3!("Settings")
+                    UI.slider!("Confidence Threshold", 0.0:0.05:1.0;
+                        default = 0.5, id = "conf-thresh")
+                    UI.number_input!("Frame Skip (process every Nth frame):",
+                        default = 1, id = "frame-skip")
+                    UI.button!("▶ Run Pose Estimation", class = "primary") do
+                        run_pose!()
+                    end
+                end
+
+                UI.div!(id = "results", visible = false) do
+                    UI.tabs!(["Trajectories", "Ethogram", "Raw Data"])
+                    UI.div!(id = "tab-content")
+                end
+            end
+        end
+    end
+end
+
+# --- Video loading ---
+function load_video!(file)
+    current_video = Video.load(file)
+    player = Video.player!(current_video; id = "main-player")
+    UI.replace!("video-pane", player)
+    UI.show!("controls")
+
+    info = Video.info(current_video)
+    UI.update_badge!("status",
+        text = "$(info.width)×$(info.height) | $(info.fps) fps | $(info.duration)s | $(info.frame_count) frames"
+    )
+end
+
+# --- Pose estimation ---
+function run_pose!()
+    threshold = UI.get_value("conf-thresh")
+    skip = UI.get_value("frame-skip")
+
+    UI.update_badge!("status", text = "Processing frames on GPU...")
+
+    # Process every frame (or every Nth frame)
+    all_keypoints = Video.map_frames(current_video; step = skip) do frame, frame_idx
+        kps = AI.pose_estimate(pose_model, frame;
+            skeleton = skeleton,
+            confidence_threshold = threshold
+        )
+        (frame = frame_idx, keypoints = kps)
+    end
+
+    # Build a Polars dataframe of all coordinates
+    keypoints_df = Polars.from_pose_results(all_keypoints, skeleton)
+
+    # Overlay on video player
+    Video.overlay_keypoints!("main-player", all_keypoints;
+        skeleton = skeleton,
+        color_by = :confidence,
+        line_width = 2
+    )
+
+    UI.show!("results")
+    render_trajectories!()
+
+    n_frames = nrow(unique(keypoints_df, :frame))
+    UI.update_badge!("status", text = "✅ Processed $n_frames frames")
+end
+
+# --- Analysis tabs ---
+function render_trajectories!()
+    UI.update!("tab-content") do
+        # Nose trajectory (top-down view)
+        nose = filter(keypoints_df, :(keypoint == "nose"))
+        Plot.scatter!(nose; x = :x, y = :y, color = :frame,
+            title = "Nose Trajectory (top-down)",
+            aspect = :equal
+        )
+
+        # All keypoints over time
+        Plot.line!(keypoints_df; x = :frame, y = :x,
+            color = :keypoint, title = "X position over time")
+    end
+end
+
+function render_ethogram!()
+    UI.update!("tab-content") do
+        # Behavioral classification from pose data
+        behaviors = Analysis.ethogram(keypoints_df;
+            zones = [
+                :center => (x = 100:500, y = 100:400),
+                :periphery => :outside_center
+            ],
+            metrics = [:distance_traveled, :velocity, :freezing_bouts,
+                       :rearing_events, :grooming_bouts],
+            smoothing = :median,
+            window = 5
+        )
+
+        Plot.timeline!(behaviors; title = "Behavioral Ethogram")
+        UI.table!(behaviors.summary; exportable = true)
+    end
+end
+
+function render_raw_data!()
+    UI.update!("tab-content") do
+        UI.table!(keypoints_df;
+            virtual_scroll = true,
+            sortable = true,
+            exportable = true
+        )
+    end
+end
+
+# --- Export ---
+Window.@shortcut "ctrl+s" begin
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    write!(dir, "keypoints.csv", Polars.to_csv(keypoints_df))
+    write!(dir, "ethogram.csv", Polars.to_csv(Analysis.ethogram(keypoints_df)))
+    UI.toast("Data exported!")
+end

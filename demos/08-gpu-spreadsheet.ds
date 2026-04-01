@@ -1,0 +1,148 @@
+# Demo 08: GPU Spreadsheet
+#
+# A spreadsheet that handles 100 million rows. Formulas compile to Wasm
+# via the JIT. Heavy aggregations dispatch to WebGPU compute shaders
+# automatically. Feels like Excel, runs like a supercomputer.
+#
+# What it proves:
+#   Shard Bank (10 GiB in-browser) + WebGPU compute + JIT formula
+#   compilation + Command Queue (virtual-scrolling millions of rows at 60fps).
+#
+# Server cost: $0
+# Compute location: Visitor's CPU + GPU
+# Install required: No
+
+using WebNative: Sheet, Bank, WebGPU, Ingest, Polars, UI, Plot, Layout, Style, Vault, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Inter", cells = "JetBrains Mono"),
+    colors = (primary = "#ffffff", accent = "#16a34a", surface = "#f8fafc",
+              grid = "#e2e8f0", header = "#f1f5f9"),
+    spacing = :compact,
+    mode = :light
+))
+
+# --- Compute substrates ---
+cpu_bank = allocate(Bank, :cpu; target = 10GiB)
+gpu_bank = allocate(Bank, :gpu; target = 8GiB)
+
+# --- Sheet ---
+sheet = Sheet.create!(
+    virtual_scroll = true,       # Only render visible rows
+    gpu_threshold = 10_000_000,  # Auto-dispatch to GPU above this
+    formula_jit = true           # JIT-compile formulas to Wasm
+)
+
+# --- Layout ---
+Layout.page!(:spreadsheet) do
+    Layout.header!("📊 GPU Spreadsheet") do
+        UI.button!("📂 Import Data") do
+            import_data!()
+        end
+        UI.button!("📊 Chart Selection") do
+            chart_selection!()
+        end
+        UI.button!("💾 Export") do
+            export_data!()
+        end
+        UI.badge!(id = "row-count", text = "Empty")
+        UI.badge!(id = "compute-mode", text = "CPU")
+    end
+
+    Layout.main!(sheet)
+
+    Layout.footer!() do
+        # Formula bar
+        Sheet.formula_bar!(sheet)
+        # Status: shows compute time for last operation
+        UI.text!(id = "status", text = "Ready")
+    end
+end
+
+# --- Import ---
+function import_data!()
+    UI.drop_zone_modal!("Drop .parquet, .csv, or .xlsx") do file
+        manifest = Ingest.route!(file, cpu_bank) do db
+            query(db, "SELECT * FROM '$(file.name)'")
+        end
+
+        df = Polars.dataframe(manifest; strategy = :arena)
+        Sheet.bind!(sheet, df)
+
+        UI.update_badge!("row-count", text = "$(nrow(df)) rows")
+
+        if nrow(df) > 10_000_000
+            UI.update_badge!("compute-mode", text = "GPU ⚡")
+        end
+    end
+end
+
+# --- Formula execution ---
+# When a user types a formula like =SUM(A1:A100000000), the engine:
+# 1. Parses the formula expression
+# 2. JIT-compiles it to a Wasm kernel (first time) or reuses cached kernel
+# 3. If the range exceeds gpu_threshold, dispatches to WebGPU compute shader
+# 4. Updates the cell with the result
+#
+# Supported formulas (v1):
+#   =SUM(range)        =AVG(range)        =COUNT(range)
+#   =MIN(range)        =MAX(range)        =STDEV(range)
+#   =FILTER(range, condition)
+#   =VLOOKUP(value, range, col)
+#   =IF(condition, true_val, false_val)
+#   Arithmetic: +, -, *, /, ^, %
+
+Sheet.on_formula!(sheet) do cell, expr
+    t = @elapsed begin
+        result = Sheet.compute!(cell, expr;
+            cpu_bank = cpu_bank,
+            gpu_bank = gpu_bank,
+            gpu_threshold = 10_000_000
+        )
+    end
+
+    backend = result.used_gpu ? "GPU" : "CPU"
+    UI.update!("status", text = "$(expr) → $(backend) in $(round(t * 1000))ms")
+end
+
+# --- Chart selection ---
+function chart_selection!()
+    selected = Sheet.get_selection(sheet)
+    if isnothing(selected)
+        UI.toast("Select some cells first", style = :warning)
+        return
+    end
+
+    UI.modal!("Create Chart") do
+        chart_type = UI.select!(["Bar", "Line", "Scatter", "Histogram"])
+        UI.button!("Create") do
+            data = Sheet.selection_to_dataframe(selected)
+            plot = if chart_type == "Scatter"
+                Plot.scatter!(data; x = 1, y = 2)
+            elseif chart_type == "Histogram"
+                Plot.histogram!(data; x = 1, bins = 50)
+            elseif chart_type == "Line"
+                Plot.line!(data; x = 1, y = 2)
+            else
+                Plot.bar!(data; x = 1, y = 2)
+            end
+            UI.dismiss_modal!()
+        end
+    end
+end
+
+# --- Export ---
+function export_data!()
+    dir = Vault.mount(:os_folder; start_in = :downloads)
+    df = Sheet.to_dataframe(sheet)
+    write!(dir, "export.parquet", Polars.to_parquet(df))
+    UI.toast("Exported as Parquet!")
+end
+
+# --- Keyboard shortcuts ---
+Window.@shortcut "ctrl+s" begin
+    dir = Vault.mount(:os_folder; start_in = :documents)
+    Sheet.save!(sheet, dir, "spreadsheet.dsheet")
+    UI.toast("Saved!")
+end

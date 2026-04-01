@@ -1,0 +1,212 @@
+# Demo 14: Histopathology Slide Viewer + AI Detection
+#
+# A pathologist opens a whole-slide image (WSI) — 50,000×50,000 pixel
+# pyramidal TIFFs, often 2–10 GB each. The browser streams tiles from
+# the local file, renders via WebGPU, and runs a tumor detection model
+# on regions of interest. All local.
+#
+# What it proves:
+#   File System Access (streaming tiles from local disk) + WebGPU rendering
+#   + WebGPU AI inference + zero-cost alternative to $50K/seat pathology
+#   software (Aperio, HALO).
+#
+# Server cost: $0 (static hosting on hospital intranet)
+# Compute location: Pathologist's workstation GPU
+# Install required: No
+
+using WebNative: Image, AI, WebGPU, Bank, Canvas, Vault, UI, Layout, Style, Window
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#0c0c0c", accent = "#dc2626", surface = "#171717",
+              tumor = "#ef4444", normal = "#22c55e", uncertain = "#f59e0b"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Substrates ---
+gpu_bank = allocate(Bank, :gpu; target = 12GiB)
+
+# --- AI Models ---
+tumor_det = AI.load_model("https://models.bio.org/pathology-tumor-det.gguf";
+    backend = :webgpu, cache = :persistent, vram = gpu_bank)
+
+tissue_cls = AI.load_model("https://models.bio.org/pathology-tissue-cls.gguf";
+    backend = :webgpu, cache = :persistent, vram = gpu_bank)
+
+# --- Slide folder ---
+slides_dir = nothing
+
+# --- State ---
+current_slide = nothing
+annotations = []
+
+# --- Layout ---
+Layout.page!(:pathology) do
+    Layout.header!("🔬 Digital Pathology") do
+        UI.button!("📂 Open Slide Folder") do
+            slides_dir = Vault.mount(:os_folder;
+                prompt = "Select your slides folder",
+                start_in = :documents
+            )
+            render_slide_browser!()
+        end
+        UI.badge!(id = "gpu-status")
+        UI.badge!(id = "privacy", text = "🔒 Patient data never leaves this machine")
+    end
+
+    Layout.main!() do
+        Layout.split!(ratio = 0.75) do
+            # Left: WSI viewer
+            UI.div!(id = "slide-viewer") do
+                UI.text!("Open a slide folder to begin")
+            end
+
+            # Right: tools + results
+            UI.div!(id = "tools-panel") do
+                UI.div!(id = "slide-browser")
+
+                UI.div!(id = "ai-tools", visible = false) do
+                    UI.h3!("AI Analysis")
+
+                    UI.button!("🔍 Detect Tumors in View") do
+                        detect_tumors_viewport!()
+                    end
+
+                    UI.button!("🔍 Scan Entire Slide") do
+                        scan_full_slide!()
+                    end
+
+                    UI.button!("🏷 Classify Tissue Regions") do
+                        classify_tissue!()
+                    end
+
+                    UI.h3!("Annotation Tools")
+                    Canvas.toolbar_annotation!(
+                        tools = [:polygon, :rectangle, :point, :ruler, :area_measure],
+                        labels = ["Tumor", "Necrosis", "Stroma", "Normal", "Uncertain"]
+                    )
+
+                    UI.h3!("Results")
+                    UI.div!(id = "detection-results")
+                end
+            end
+        end
+    end
+end
+
+# --- Slide browser ---
+function render_slide_browser!()
+    slides = Vault.list(slides_dir, ext = [".svs", ".ndpi", ".tiff", ".mrxs"])
+
+    UI.update!("slide-browser") do
+        UI.h3!("Slides ($(length(slides)))")
+        for slide in slides
+            UI.card!(slide.name; compact = true) do
+                open_slide!(slide)
+            end
+        end
+    end
+end
+
+# --- Open slide ---
+function open_slide!(slide_file)
+    UI.toast("Opening slide...")
+
+    # Pyramidal tile streaming — only loads tiles at current zoom/viewport
+    current_slide = Image.open_wsi(slide_file;
+        tile_size = 512,
+        cache = :opfs   # Cache decoded tiles in OPFS for fast re-visits
+    )
+
+    # WebGPU-rendered viewer — handles 50K×50K at 60fps
+    viewer = Image.wsi_viewer!(current_slide;
+        id = "wsi-viewer",
+        minimap = true,
+        scale_bar = true,
+        zoom_levels = current_slide.pyramid_levels
+    )
+
+    UI.replace!("slide-viewer", viewer)
+    UI.show!("ai-tools")
+
+    # Load existing annotations if any
+    ann_file = "$(slide_file.name).annotations.json"
+    if Vault.exists(slides_dir, ann_file)
+        annotations = JSON.parse(read(slides_dir, ann_file))
+        Canvas.load_annotations!("wsi-viewer", annotations)
+    end
+
+    info = Image.wsi_info(current_slide)
+    UI.toast("$(info.width)×$(info.height) | $(info.levels) pyramid levels | $(info.mpp) µm/px")
+end
+
+# --- AI: Tumor detection on current viewport ---
+function detect_tumors_viewport!()
+    region = Image.current_viewport("wsi-viewer")
+    UI.toast("Running tumor detection on GPU...")
+
+    detections = AI.detect(tumor_det, region;
+        tile_size = 512,
+        tile_overlap = 64,
+        nms_threshold = 0.5
+    )
+
+    Canvas.draw_boxes!("wsi-viewer", detections;
+        color_by = :confidence,
+        colors = Dict(:high => :tumor, :medium => :uncertain, :low => :normal),
+        label = :confidence
+    )
+
+    UI.update!("detection-results") do
+        n = length(detections)
+        high_conf = count(d -> d.confidence > 0.8, detections)
+        UI.text!("Found $n regions ($high_conf high confidence)")
+        UI.table!(Polars.from_detections(detections);
+            sortable = true, exportable = true)
+    end
+end
+
+# --- AI: Full slide scan ---
+function scan_full_slide!()
+    UI.toast("Scanning full slide — this may take a few minutes...")
+
+    # Process the entire slide at a diagnostically relevant magnification
+    heatmap = AI.scan_wsi(tumor_det, current_slide;
+        magnification = 20,     # 20x equivalent
+        tile_size = 512,
+        stride = 256,
+        progress = true         # Show progress bar
+    )
+
+    # Overlay probability heatmap
+    Image.overlay_heatmap!("wsi-viewer", heatmap;
+        colormap = :hot,
+        opacity = 0.3,
+        threshold = 0.5
+    )
+end
+
+# --- Annotation saving ---
+Canvas.on_annotate!("wsi-viewer") do new_annotations
+    annotations = new_annotations
+    ann_file = "$(current_slide.name).annotations.json"
+    write!(slides_dir, ann_file, JSON.stringify(annotations))
+end
+
+# --- Export ---
+Window.@shortcut "ctrl+s" begin
+    if !isnothing(current_slide)
+        ann_file = "$(current_slide.name).annotations.json"
+        write!(slides_dir, ann_file, JSON.stringify(annotations))
+        UI.toast("Annotations saved!")
+    end
+end
+
+# --- GPU status ---
+AI.on_loaded!(tumor_det) do
+    info = WebGPU.device_info()
+    UI.update_badge!("gpu-status",
+        text = "✅ $(info.name) | $(info.vram_total) VRAM")
+end

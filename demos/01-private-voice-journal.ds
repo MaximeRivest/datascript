@@ -1,0 +1,89 @@
+# Demo 01: Private Voice Journal
+#
+# A personal note vault where you speak into the mic and a 3B Whisper model
+# (running on YOUR GPU via WebGPU) transcribes it into .md notes stored
+# in your OS ~/Journal folder.
+#
+# What it proves:
+#   WebGPU inference + File System Access + OPFS cache + zero cloud cost.
+#   The developer who builds this pays $0 for AI compute.
+#   Every visitor runs their own model.
+#
+# Server cost: $0
+# Compute location: Visitor's GPU
+# Install required: No (PWA optional for zero-click saves)
+
+using WebNative: AI, Vault, UI, Media, Layout, Style, Markdown
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#1a1a2e", accent = "#e94560", surface = "#16213e"),
+    spacing = :comfortable,
+    mode = :dark
+))
+
+# --- AI Model (downloaded once, cached permanently on visitor's GPU) ---
+whisper = AI.load_model("https://models.cdn.org/whisper-3b.gguf";
+    backend = :webgpu,
+    cache = :persistent
+)
+
+# --- Storage (real OS folder — researcher keeps their raw .md files) ---
+journal = Vault.mount(:os_folder;
+    prompt = "Choose where to save your journal",
+    start_in = :documents,
+    create_if_missing = "VoiceJournal"
+)
+
+# --- Hot cache for instant loads ---
+cache = Vault.mount(:local)
+Vault.sync!(cache, journal; interval = Minute(1), sync_on_close = true)
+
+# --- Microphone ---
+mic = Media.microphone()
+
+# --- Layout ---
+Layout.page!(:journal) do
+    Layout.header!("🎙 Voice Journal")
+
+    # Sidebar: list of past entries
+    Layout.sidebar!() do
+        entries = sort(Vault.list(journal, ext = ".md"); by = :modified, rev = true)
+        for entry in entries
+            UI.link!(entry.name) do
+                content = Markdown.render!(read(journal, entry.name))
+                Layout.update_main!(content)
+            end
+        end
+    end
+
+    # Main area: current entry or recording
+    Layout.main!() do
+        UI.text!("Tap record and start speaking. Your words stay on this machine.")
+    end
+end
+
+# --- Recording ---
+UI.button!("🎙 Record", id = "record-btn") do
+    UI.set_text!("record-btn", "⏹ Recording...")
+    audio = Media.record!(mic; max = Minute(5))
+    UI.set_text!("record-btn", "⏳ Transcribing...")
+
+    # Transcription runs on the LOCAL GPU — never leaves the machine
+    text = whisper.transcribe(audio)
+
+    # Save as markdown
+    filename = "$(today())_$(Time.now_compact()).md"
+    write!(journal, filename, "# $(today())\n\n$text\n")
+
+    # Update display
+    Layout.update_main!(Markdown.render!(text))
+    UI.set_text!("record-btn", "🎙 Record")
+    UI.toast("Entry saved: $filename")
+end
+
+# --- Keyboard shortcut ---
+Window.@shortcut "ctrl+r" begin
+    UI.click!("record-btn")
+end

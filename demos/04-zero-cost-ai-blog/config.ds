@@ -1,0 +1,96 @@
+# Demo 04: The $0 AI Blog
+#
+# A beautiful static blog where every post has a "Listen" button.
+# A 3B TTS model runs on the READER'S GPU. The blogger writes .md files,
+# pushes to pages.datascript.org, and pays nothing.
+# No API keys, no OpenAI bill, no backend.
+#
+# What it proves:
+#   Full authoring stack replacement (.ds + .md → published site) +
+#   WebGPU inference at the edge (the reader's machine).
+#
+# Server cost: Static hosting only ($0 on pages.datascript.org)
+# Compute location: Reader's GPU
+# Install required: No
+#
+# Project structure:
+#   config.ds          ← this file
+#   posts/
+#     hello-world.md
+#     browser-native-future.md
+#   assets/
+#     photo.jpg
+
+using WebNative: Router, Vault, Markdown, AI, WebGPU, UI, Layout, Style, System
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Newsreader", code = "JetBrains Mono"),
+    colors = (primary = "#1c1c1c", accent = "#c0392b", surface = "#fefefe"),
+    spacing = :reading,   # Wider line-height, max-width for readability
+    mode = :light
+))
+
+# --- Content source ---
+posts = Vault.mount(:local, "./posts")
+
+# --- TTS Model (downloaded once to reader's OPFS, runs on THEIR GPU) ---
+tts = AI.load_model("https://models.cdn.org/tts-3b.gguf";
+    backend = :webgpu,
+    cache = :persistent
+)
+
+# --- Layout shell ---
+Layout.page!(:blog) do
+    Layout.nav!(["Home" => "/", "Archive" => "/archive", "About" => "/about"])
+    Layout.main!(Router.outlet())
+    Layout.footer!("© 2026 — Built with DataScript. $0 hosting cost.")
+end
+
+# --- Routes ---
+Router.route("/") do
+    all_posts = sort(Vault.list(posts, ext = ".md"); by = :modified, rev = true)
+
+    for post in all_posts[1:min(5, end)]
+        meta = Markdown.frontmatter(read(posts, post.name))
+        UI.article_card!(
+            title = meta.title,
+            date = meta.date,
+            excerpt = meta.excerpt,
+            link = "/post/$(post.stem)"
+        )
+    end
+end
+
+Router.route("/post/:slug") do slug
+    raw = read(posts, "$slug.md")
+    meta = Markdown.frontmatter(raw)
+    content = Markdown.render!(raw)
+
+    UI.h1!(meta.title)
+    UI.date!(meta.date)
+
+    # The magic: TTS on the reader's GPU
+    UI.button!("🔊 Listen to this post") do
+        UI.toast("Generating audio on your GPU...")
+        audio = tts.speak(content.text)
+        UI.audio_player!(audio)
+    end
+
+    UI.article!(content)
+end
+
+Router.route("/archive") do
+    all_posts = sort(Vault.list(posts, ext = ".md"); by = :modified, rev = true)
+    for post in all_posts
+        meta = Markdown.frontmatter(read(posts, post.name))
+        UI.link!("$(meta.date) — $(meta.title)", href = "/post/$(post.stem)")
+    end
+end
+
+# --- PWA install prompt (optional upgrade for readers) ---
+if System.is_installable_pwa()
+    UI.add_button!(Layout.nav(), "📲 Install App") do
+        System.prompt_pwa_install()
+    end
+end

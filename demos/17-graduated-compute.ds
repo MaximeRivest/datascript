@@ -1,0 +1,362 @@
+# Demo 17: Graduated Resources — Local-First, Cloud When Needed
+#
+# Demonstrates the unified resource graduation system across GPU, RAM,
+# and Storage. The same DataScript code runs everywhere. The runtime
+# probes the user's hardware and transparently picks the best execution
+# tier for each resource dimension independently.
+#
+# Example app: A genomics analysis platform that handles everything from
+# a quick variant lookup (runs on any laptop) to a full whole-genome
+# association study (needs 64GB RAM + big GPU + terabytes of reference data).
+#
+# The developer writes the logic ONCE. The runtime adapts.
+#
+# What it proves:
+#   Compute.graduated! across GPU, RAM, and Storage.
+#   Users with powerful hardware pay nothing.
+#   Users with modest hardware still get the full experience via overflow.
+#   Developer only pays for what local hardware can't handle.
+
+using WebNative: Compute, Bank, Vault, AI, WebGPU, Ingest, Polars
+using WebNative: UI, Layout, Style, Plot, System, Router
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Inter", code = "JetBrains Mono"),
+    colors = (primary = "#0f172a", accent = "#3b82f6", surface = "#1e293b"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# ============================================================
+# UNIFIED RESOURCE GRADUATION
+# ============================================================
+#
+# The runtime probes the user's hardware once on load:
+#   - GPU: VRAM capacity, compute capability
+#   - RAM: available system memory (navigator.deviceMemory + heuristics)
+#   - Storage: OPFS quota remaining, disk space
+#
+# Each dimension graduates INDEPENDENTLY. A user might have:
+#   - Great GPU (local)  +  Low RAM (cloud)  +  Plenty of storage (local)
+#
+# The developer configures thresholds. The runtime handles the rest.
+
+Compute.graduated!(
+
+    # ==========================================================
+    # GPU GRADUATION
+    # ==========================================================
+    gpu = (
+        tiers = [
+            # Tier 1: Beefy discrete GPU — everything local
+            (when = Compute.probe(:gpu_vram) >= 8GiB,
+             mode = :local,
+             label = "🖥️ GPU: Running on your $(Compute.probe(:gpu_name))"),
+
+            # Tier 2: Modest GPU — light inference local, heavy remote
+            (when = Compute.probe(:gpu_vram) >= 2GiB,
+             mode = :hybrid,
+             local  = [:inference_small, :rendering, :previews],
+             remote = [:inference_large, :training, :batch_processing]),
+
+            # Tier 3: No usable GPU / integrated graphics
+            (when = true,
+             mode = :remote,
+             label = "☁️ GPU: Cloud-accelerated")
+        ],
+        # What to do if user declines cloud and local can't handle it
+        degrade = (
+            strategy = :lower_precision,  # Use quantized models, fewer passes
+            notify = "Using lighter models for your hardware. Results may be less precise."
+        )
+    ),
+
+    # ==========================================================
+    # RAM GRADUATION
+    # ==========================================================
+    ram = (
+        tiers = [
+            # Tier 1: Plenty of RAM — full Shard Bank local
+            (when = Compute.probe(:available_ram) >= 12GiB,
+             mode = :local,
+             label = "🖥️ RAM: $(Compute.probe(:available_ram)) available locally"),
+
+            # Tier 2: Modest RAM — keep hot data local, overflow to cloud
+            (when = Compute.probe(:available_ram) >= 4GiB,
+             mode = :hybrid,
+             local_budget = Compute.probe(:available_ram) * 0.6,
+             overflow = :remote,
+             strategy = :lru),  # Least-recently-used eviction to cloud
+
+            # Tier 3: Very low RAM (e.g., phone, old Chromebook)
+            (when = true,
+             mode = :remote,
+             label = "☁️ RAM: Processing on cloud (limited local memory)")
+        ],
+        degrade = (
+            strategy = :sample,  # Process a statistical sample instead of full dataset
+            sample_size = 1_000_000,
+            notify = "Analyzing a 1M-row sample. Full analysis requires more memory."
+        )
+    ),
+
+    # ==========================================================
+    # STORAGE GRADUATION
+    # ==========================================================
+    storage = (
+        tiers = [
+            # Tier 1: Plenty of disk — cache everything in OPFS
+            (when = Compute.probe(:storage_available) >= 20GiB,
+             mode = :local,
+             label = "🖥️ Storage: $(Compute.probe(:storage_available)) available"),
+
+            # Tier 2: Moderate disk — cache hot data, stream the rest
+            (when = Compute.probe(:storage_available) >= 2GiB,
+             mode = :hybrid,
+             local_cache = Compute.probe(:storage_available) * 0.5,
+             overflow = :stream,       # Stream from cloud on-demand, don't cache
+             eviction = :lru),
+
+            # Tier 3: Very low disk (phone, locked-down hospital kiosk)
+            (when = true,
+             mode = :stream,
+             label = "☁️ Storage: Streaming from cloud (low local storage)")
+        ],
+        degrade = (
+            strategy = :reduce_resolution,
+            notify = "Loading lower-resolution data to fit local storage."
+        )
+    ),
+
+    # ==========================================================
+    # REMOTE ENDPOINT CONFIGURATION
+    # ==========================================================
+    remote = (
+        endpoint = "https://compute.mygenomics.com/api/v1",
+        auth = :app_token,
+
+        # What the cloud endpoint provides:
+        capabilities = (
+            gpu = "8× A100 80GB",
+            ram = "512 GB",
+            storage = "50 TB reference data pre-loaded"
+        )
+    ),
+
+    # ==========================================================
+    # USER CONSENT (never silent — user always knows)
+    # ==========================================================
+    consent = (
+        # Shown the first time cloud resources are needed
+        message = "Some operations need more resources than your device has. " *
+                  "Send data to our secure cloud for processing?",
+
+        # Per-dimension privacy notes
+        privacy = (
+            gpu = "Video frames / model inputs are processed and immediately deleted.",
+            ram = "Data chunks are encrypted in transit and not persisted.",
+            storage = "Reference databases are public data. Your private data stays local."
+        ),
+
+        remember = true,           # "Don't ask again" checkbox
+        granular = true,           # Let user approve GPU/RAM/storage separately
+        revocable = true,          # User can change their mind in settings
+        decline_fallback = :degrade  # Fall back to degraded local mode
+    ),
+
+    # ==========================================================
+    # COST TRANSPARENCY
+    # ==========================================================
+    billing = (
+        model = :usage,
+        estimate_before_run = true,
+        free_tier = (
+            gpu = Minute(10),
+            ram = GiB(2) * Hour(1),    # 2 GiB-hours of remote RAM
+            storage = GiB(5)            # 5 GiB of cloud cache
+        ),
+        rates = (
+            gpu = 0.03,                 # $/minute of cloud GPU
+            ram = 0.005,                # $/GiB-hour of cloud RAM
+            storage = 0.01              # $/GiB-month of cloud cache
+        ),
+        currency = :usd
+    )
+)
+
+# ============================================================
+# APP CODE — Developer writes ONCE, runs anywhere
+# ============================================================
+# The developer does NOT write if/else for local vs cloud.
+# They use standard DataScript APIs. The graduated! config
+# makes the routing decisions transparently.
+
+# --- Allocate resources (graduated-aware) ---
+# If local RAM is enough, this creates a local Shard Bank.
+# If hybrid, it creates a local bank + cloud overflow.
+# If remote, it's a thin proxy to a cloud-side bank.
+bank = allocate(Bank, :cpu; target = 12GiB)
+
+# Same for GPU
+gpu = allocate(Bank, :gpu; target = 8GiB)
+
+# Same for storage — models + reference data
+# Large reference DBs stream from cloud if local storage is limited
+vault = Vault.mount(:graduated;
+    local_path = "cache/",
+    remote_prefix = "s3://mygenomics-public/references/"
+)
+
+# --- AI models (graduated-aware loading) ---
+# If user has enough VRAM: download to OPFS, load to local GPU
+# If hybrid: small model local, large model on cloud endpoint
+# If remote: model stays on cloud, inference calls are RPC
+variant_model = AI.load_model("variant-effect-predictor-3b.gguf";
+    backend = :auto,       # Respects graduated! GPU config
+    cache = :persistent,
+    fallback = :remote     # If local GPU can't fit it, use cloud
+)
+
+# --- Layout ---
+Layout.page!(:genomics) do
+    Layout.header!("🧬 Genomics Platform") do
+        # Resource dashboard — shows current tier for each dimension
+        Compute.resource_dashboard!()
+    end
+
+    Layout.sidebar!() do
+        UI.nav_item!("Quick Lookup", href = "/lookup")
+        UI.nav_item!("Full Analysis", href = "/analysis")
+        UI.nav_item!("GWAS", href = "/gwas")
+        UI.nav_item!("⚙️ Resource Settings", href = "/settings")
+    end
+
+    Layout.main!(Router.outlet())
+end
+
+# --- Quick variant lookup (runs on anything — even a phone) ---
+Router.route("/lookup") do
+    UI.h2!("Quick Variant Lookup")
+    UI.search_input!("Gene or variant (e.g., BRCA1, rs1234):") do query
+        # This is a lightweight query — always runs locally
+        # Even the :stream storage tier can handle it (just fetches one record)
+        result = Compute.run!(:lookup) do
+            ref = Ingest.query(vault, "clinvar_2026.parquet") do db
+                query(db, "SELECT * FROM data WHERE gene = '$query' OR variant_id = '$query'")
+            end
+            Polars.dataframe(ref)
+        end
+        UI.table!(result; exportable = true)
+    end
+end
+
+# --- Full analysis (needs RAM for Shard Bank) ---
+Router.route("/analysis") do
+    UI.h2!("Full Variant Analysis")
+
+    UI.drop_zone!("Drop .vcf file") do file
+        # Compute.run! checks the RAM graduation tier:
+        # - Local: routes into local Shard Bank
+        # - Hybrid: hot partitions local, cold partitions streamed from cloud
+        # - Remote: VCF uploaded to cloud, processed there, results streamed back
+        # - Degraded: processes a 1M-row sample locally
+        manifest = Compute.run!(:analysis) do
+            Ingest.route!(file, bank) do db
+                query(db, "SELECT * FROM read_csv('dropped.vcf', delim='\\t', comment='#')")
+            end
+        end
+
+        df = Polars.dataframe(manifest; strategy = :arena)
+
+        UI.table!(df; virtual_scroll = true, sortable = true)
+        Plot.histogram!(df; x = :qual, bins = 100, title = "Quality Distribution")
+
+        # AI variant effect prediction (GPU-graduated)
+        UI.button!("🧠 Predict Variant Effects") do
+            # If local GPU: runs inference locally
+            # If hybrid: batches sent to cloud GPU
+            # If degraded: uses a smaller/quantized model locally
+            predictions = Compute.run!(:inference_large) do
+                AI.predict_batch(variant_model, df; columns = [:chrom, :pos, :ref, :alt])
+            end
+            UI.table!(predictions; highlight = :pathogenicity)
+        end
+    end
+end
+
+# --- GWAS (needs everything — big GPU, lots of RAM, huge reference data) ---
+Router.route("/gwas") do
+    UI.h2!("Genome-Wide Association Study")
+    UI.text!("This analysis requires significant compute resources.")
+
+    # Show what will run where BEFORE starting
+    Compute.resource_preview!(:gwas;
+        gpu = "Matrix operations on genotype data",
+        ram = "Full genotype matrix (~30 GiB for 500K variants × 10K samples)",
+        storage = "Reference panel: 1000 Genomes (~15 GiB)"
+    )
+    # Shows something like:
+    # GPU:     🖥️ Local (RTX 3090, 23 GiB VRAM) — FREE
+    # RAM:     ☁️ Cloud (need 30 GiB, you have 8 GiB) — est. $0.45
+    # Storage: 🔀 Hybrid (5 GiB cached locally, 10 GiB streaming) — FREE (public data)
+    # Total estimated cost: $0.45
+
+    UI.button!("▶ Run GWAS", class = "primary") do
+        Compute.run!(:batch_processing) do
+            # The developer doesn't care where this runs.
+            # The runtime routes each sub-operation optimally.
+            genotypes = Ingest.route!("genotypes.bed", bank) do db
+                query(db, "SELECT * FROM plink_scan('genotypes')")
+            end
+            phenotypes = Polars.read_csv("phenotypes.csv")
+
+            results = Stats.gwas(genotypes, phenotypes;
+                model = :linear,
+                covariates = [:age, :sex, :pc1, :pc2],
+                maf_threshold = 0.01
+            )
+
+            Plot.manhattan!(results; title = "GWAS Results")
+            Plot.qq!(results; title = "QQ Plot")
+            UI.table!(filter(results, :(p_value < 5e-8)); title = "Significant Hits")
+        end
+    end
+end
+
+# --- Settings: user controls their resource preferences ---
+Router.route("/settings") do
+    UI.h2!("⚙️ Resource Settings")
+
+    # Current hardware detection
+    UI.h3!("Your Hardware")
+    Compute.hardware_summary!()
+    # Shows:
+    # GPU: NVIDIA RTX 3060 (12 GiB VRAM)
+    # RAM: 16 GiB total, ~9 GiB available
+    # Storage: 45 GiB OPFS quota, 12 GiB used
+
+    # Per-dimension consent toggles
+    UI.h3!("Cloud Permissions")
+    Compute.consent_settings!()
+    # Toggle: "Allow cloud GPU processing" [ON/OFF]
+    # Toggle: "Allow cloud RAM overflow"    [ON/OFF]
+    # Toggle: "Allow cloud storage streaming" [ON/OFF]
+    # Button: "Revoke all cloud permissions"
+
+    # Usage & cost dashboard
+    UI.h3!("Usage This Month")
+    Compute.usage_dashboard!()
+    # GPU cloud: 3.2 minutes ($0.10)
+    # RAM cloud: 0 GiB-hours ($0.00) — everything fit locally!
+    # Storage cloud: 15 GiB streamed ($0.00 — public reference data)
+    # Total: $0.10
+
+    # Data locality audit
+    UI.h3!("Data Locality Audit")
+    Compute.locality_audit!()
+    # Shows which data touched which tier:
+    # ✅ patient_variants.vcf — LOCAL ONLY (never sent to cloud)
+    # ✅ clinvar_2026.parquet — STREAMED (public reference data)
+    # ✅ genotypes.bed — LOCAL RAM + CLOUD RAM OVERFLOW (encrypted in transit)
+end

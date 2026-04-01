@@ -1,0 +1,100 @@
+# Demo 09: Interactive Textbook
+#
+# A professor writes a physics textbook in .typst with embedded .ds simulations.
+# Students open the URL — no install — and interact with live 3D physics
+# (WebGPU), manipulate equations, and run experiments.
+# The textbook saves their progress to OPFS. Works offline on a plane.
+#
+# What it proves:
+#   .typst + .ds authoring replacing LaTeX+HTML. WebGPU for 3D.
+#   OPFS for offline. Service Worker for airplane mode.
+#   Zero hosting cost for the professor.
+#
+# Server cost: Static hosting only
+# Compute location: Student's GPU
+# Install required: No
+#
+# Project structure:
+#   config.ds
+#   chapters/
+#     01-mechanics.typst
+#     02-waves.typst
+#     03-thermodynamics.typst
+#   simulations/
+#     pendulum.ds
+#     wave-interference.ds
+#     three-body.ds
+
+using WebNative: Router, Vault, Typst, UI, Layout, Style, System
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = (body = "Crimson Pro", math = "Latin Modern Math", code = "JetBrains Mono"),
+    colors = (primary = "#1a1a1a", accent = "#2563eb", surface = "#fffdf7"),
+    spacing = :reading,
+    mode = :light
+))
+
+# --- Content sources ---
+chapters = Vault.mount(:local, "./chapters")
+sims = Vault.mount(:local, "./simulations")
+
+# --- Student progress (persists in OPFS across sessions) ---
+progress = Vault.mount(:local)
+
+# --- Layout ---
+Layout.page!(:textbook) do
+    Layout.sidebar!() do
+        UI.h3!("📖 Physics 101")
+        chapter_list = sort(Vault.list(chapters, ext = ".typst"))
+        for ch in chapter_list
+            meta = Typst.frontmatter(read(chapters, ch.name))
+            done = Vault.exists(progress, "completed/$(ch.stem)")
+            UI.nav_item!(meta.title;
+                href = "/chapter/$(ch.stem)",
+                icon = done ? "✅" : "📄"
+            )
+        end
+    end
+
+    Layout.main!(Router.outlet())
+end
+
+# --- Chapter rendering ---
+Router.route("/chapter/:slug") do slug
+    raw = read(chapters, "$slug.typst")
+    content = Typst.render!(raw)
+
+    # Typst content can contain <ds-sim> tags that embed live simulations
+    # The engine finds these and mounts the corresponding .ds module
+    Typst.on_embed!(content, "ds-sim") do attrs
+        sim_name = attrs["src"]
+        include(sims, sim_name)  # Runs the .ds simulation inline
+    end
+
+    # Track reading progress
+    UI.on_scroll_to_bottom!() do
+        write!(progress, "completed/$slug", "true")
+        UI.toast("Chapter complete! ✅")
+    end
+
+    # Bookmark current position on leave
+    Window.on_close() do _
+        write!(progress, "bookmark/$slug", string(UI.scroll_position()))
+    end
+end
+
+# Restore bookmark on load
+Router.on_navigate!() do slug
+    bookmark = tryread(progress, "bookmark/$slug")
+    if !isnothing(bookmark)
+        UI.scroll_to!(parse(Int, bookmark))
+    end
+end
+
+# --- Offline support ---
+if System.is_installable_pwa()
+    UI.banner!("📲 Install for offline reading (works on planes!)") do
+        System.prompt_pwa_install()
+    end
+end

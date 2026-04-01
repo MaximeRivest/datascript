@@ -1,0 +1,220 @@
+# Demo 16: Lab Remote Access
+#
+# The lab workstation stays alive (anti-throttled). Researchers connect
+# from home via WebRTC P2P tunnel. They get a live view of running
+# analyses, can browse results, run queries — but raw patient data
+# never leaves the hospital network.
+#
+# What it proves:
+#   Anti-throttling (Wake Lock + PiP) + WebRTC P2P + remote query
+#   execution + audit trail. Replaces SSH + VPN + tmux.
+#
+# This file is the LAB-SIDE config. The home-side client is built into
+# the same app — it detects whether it's on the lab network or remote.
+#
+# Server cost: ~$5/month (signaling server)
+# Compute location: Lab workstation (always)
+# Install required: No
+
+using WebNative: System, Network, Vault, Bank, Polars, UI, Layout, Style
+using WebNative: Auth, Audit, Compute, Image, AI, Router
+
+# --- Theme ---
+Style.apply!(Style.theme(
+    font = "Inter",
+    colors = (primary = "#0c0c0c", accent = "#06b6d4", surface = "#171717"),
+    spacing = :compact,
+    mode = :dark
+))
+
+# --- Detect environment ---
+is_lab = System.is_local_network() || System.hostname() in ["lab3-workstation", "gpu-node-1"]
+
+# ============================================================
+# LAB SIDE — The workstation that stays alive
+# ============================================================
+if is_lab
+
+    # Keep the tab alive (proven in MVT 2: 10 min, zero missed heartbeats)
+    System.prevent_throttling!(mode = :background_heavy)
+
+    # Substrates
+    cpu_bank = allocate(Bank, :cpu; target = 12GiB)
+    gpu_bank = allocate(Bank, :gpu; target = 12GiB)
+
+    # Results vault
+    results = Vault.mount(:os_folder;
+        start_in = :documents,
+        create_if_missing = "LabResults"
+    )
+
+    # Authentication
+    Auth.configure!(
+        provider = :institutional_sso,
+        roles = Dict(
+            :pi      => [:dashboard, :query, :file_browser, :raw_download, :admin],
+            :postdoc => [:dashboard, :query, :file_browser],
+            :student => [:dashboard],
+            :external => []
+        )
+    )
+
+    # Audit trail (every remote action logged)
+    Audit.enable!(
+        log_to = results,
+        track = [:logins, :queries, :downloads, :annotations, :job_submissions]
+    )
+
+    # Register as a remote-accessible node
+    node = Network.Remote.serve!(
+        name = System.hostname(),
+        auth = Auth.current(),
+        expose = [
+            :dashboard,       # Live job progress
+            :file_browser,    # Browse results (thumbnails)
+            :query,           # SQL against Shard Bank
+            :job_status,      # Check running analyses
+        ],
+        deny = [
+            :raw_download,    # Raw patient data cannot leave (unless PI)
+        ]
+    )
+
+    # --- Dashboard (visible both locally and remotely) ---
+    Layout.page!(:lab_dashboard) do
+        Layout.header!("🖥 $(System.hostname()) — Lab Node") do
+            UI.badge!(id = "node-status", text = "🟢 Online")
+            UI.badge!(id = "connections", text = "0 remote connections")
+        end
+
+        Layout.main!() do
+            # Active jobs
+            UI.div!(id = "active-jobs") do
+                UI.h3!("Running Jobs")
+                UI.text!("No active jobs")
+            end
+
+            # Recent results
+            UI.div!(id = "recent-results") do
+                UI.h3!("Recent Results")
+                recent = sort(Vault.list(results); by = :modified, rev = true)
+                for r in recent[1:min(20, end)]
+                    UI.card!(r.name; subtitle = "$(r.modified)", compact = true)
+                end
+            end
+
+            # Bank status
+            UI.div!(id = "bank-status") do
+                UI.h3!("Memory")
+                UI.progress_bar!("CPU Bank", Bank.used(cpu_bank) / Bank.capacity(cpu_bank))
+                UI.progress_bar!("GPU Bank", Bank.used(gpu_bank) / Bank.capacity(gpu_bank))
+            end
+        end
+    end
+
+    # Track remote connections
+    Network.Remote.on_connect!(node) do peer
+        n = Network.Remote.peer_count(node)
+        UI.update_badge!("connections", text = "$n remote connection$(n > 1 ? "s" : "")")
+        Audit.log!(:login, peer = peer.name, role = peer.role)
+    end
+
+# ============================================================
+# REMOTE SIDE — The researcher at home / conference
+# ============================================================
+else
+
+    Layout.page!(:remote) do
+        Layout.header!("🏠 Remote Lab Access")
+
+        Layout.main!() do
+            UI.h2!("Connect to Lab")
+            UI.text!("Sign in with your institutional credentials to access the lab workstation.")
+
+            UI.button!("🔗 Connect", class = "primary") do
+                connect_remote!()
+            end
+
+            UI.div!(id = "remote-workspace", visible = false)
+        end
+    end
+
+    function connect_remote!()
+        # Authenticate via institutional SSO
+        auth = Auth.login!(:institutional_sso)
+
+        # Connect to lab workstation via P2P tunnel
+        lab = Network.Remote.connect(
+            UI.select!("Lab Node:",
+                options = Network.Remote.discover(auth)),
+            auth = auth
+        )
+
+        UI.show!("remote-workspace")
+        render_remote_workspace!(lab)
+    end
+
+    function render_remote_workspace!(lab)
+        UI.update!("remote-workspace") do
+            Router.route("/remote/dashboard") do
+                # Live dashboard streams over WebRTC
+                UI.h2!("📊 Live Dashboard")
+                UI.live_mirror!(lab.dashboard)
+            end
+
+            Router.route("/remote/browse") do
+                # Browse completed results — thumbnails only
+                UI.h2!("📁 Results Browser")
+                files = Network.Remote.list_files(lab; path = "LabResults/")
+
+                UI.file_grid!(files) do file
+                    if Image.is_image(file)
+                        # Thumbnail streams through tunnel; full-res renders on LAB GPU
+                        Image.remote_viewer!(lab, file)
+                    else
+                        # Small files (CSV, JSON) can be viewed directly
+                        UI.code_viewer!(Network.Remote.read(lab, file))
+                    end
+                end
+            end
+
+            Router.route("/remote/query") do
+                # Run SQL against the lab's Shard Bank
+                UI.h2!("🔍 Query Lab Data")
+                UI.code_input!("SQL:", id = "remote-sql"; language = :sql)
+                UI.button!("▶ Run on Lab") do
+                    sql = UI.get_value("remote-sql")
+                    result = Network.Remote.query(lab, sql)
+                    UI.table!(result; sortable = true, exportable = true)
+                end
+            end
+
+            Router.route("/remote/jobs") do
+                # Check status of running analyses
+                UI.h2!("⚙️ Job Status")
+                jobs = Network.Remote.job_status(lab)
+                for job in jobs
+                    UI.card!(job.name;
+                        subtitle = "$(job.status) — $(job.progress)%"
+                    ) do
+                        UI.progress_bar!(job.name, job.progress / 100)
+                        if job.status == :completed
+                            UI.button!("View Results") do
+                                Router.navigate!("/remote/browse")
+                            end
+                        end
+                    end
+                end
+            end
+
+            # Navigation
+            Layout.sidebar!() do
+                UI.nav_item!("📊 Dashboard", href = "/remote/dashboard")
+                UI.nav_item!("📁 Browse Results", href = "/remote/browse")
+                UI.nav_item!("🔍 Query Data", href = "/remote/query")
+                UI.nav_item!("⚙️ Job Status", href = "/remote/jobs")
+            end
+        end
+    end
+
+end  # is_lab / remote branching
